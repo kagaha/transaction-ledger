@@ -1,0 +1,37 @@
+package com.example.transaction_ledger.support;
+
+import com.example.transaction_ledger.repository.AccountRepository;
+import com.example.transaction_ledger.repository.TransactionRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.testcontainers.mysql.MySQLContainer;
+
+// DB_PASSWORD only needs to RESOLVE: the real connection details come from the container.
+@SpringBootTest(properties = "DB_PASSWORD=unused")
+public abstract class AbstractIntegrationTest {
+
+    // ONE MySQL container for the whole test run, shared by every integration test class.
+    // It is started once below and is removed automatically when the test JVM exits.
+    // (@ServiceConnection points the app's datasource at it; Flyway runs your real migrations.)
+    @ServiceConnection
+    static final MySQLContainer mysql = new MySQLContainer("mysql:8.4");
+
+    static {
+        mysql.start();
+    }
+
+    @Autowired
+    protected AccountRepository accountRepository;
+
+    @Autowired
+    protected TransactionRepository transactionRepository;
+
+    // Every test starts with empty tables, so tests can't affect each other.
+    @BeforeEach
+    void cleanDatabase() {
+        transactionRepository.deleteAll();   // child table first (foreign key)
+        accountRepository.deleteAll();
+    }
+}
