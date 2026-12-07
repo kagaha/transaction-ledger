@@ -15,11 +15,12 @@ The Transaction Ledger API provides endpoints to manage accounts, perform credit
 - Transaction types are `CREDIT` and `DEBIT`.
 - Pagination is zero-based: the first page is `0`.
 - Monetary values are represented as JSON numbers.
-- Invalid requests return an error response according to the application's exception-handling configuration.
+- Create-transaction and transfer requests are **idempotent by `referenceId`** (see section 8).
+- Unknown JSON properties in a request body are rejected with `400 Bad Request`.
 
 ### Standard error response
 
-The application uses the following general error response structure, based on the observed insufficient-funds response:
+All errors are returned by a central exception handler using the following structure:
 
 ```json
 {
@@ -30,7 +31,7 @@ The application uses the following general error response structure, based on th
 }
 ```
 
-The timestamp and message vary depending on the error. The examples below illustrate expected error scenarios; confirm the actual status codes and messages against the running application.
+The timestamp and message vary depending on the error. The status code of each scenario below is covered by automated tests.
 
 ---
 
@@ -52,7 +53,7 @@ Creates a new account with an automatically generated ID and an initial balance 
 |---|---|---|---|
 | `name` | String | Yes | Must not be blank; maximum 100 characters |
 
-The client must not provide fields such as `id`, `balance`, or `createdAt`. Unknown request properties are expected to be rejected when strict Jackson deserialization is enabled.
+The client must not provide fields such as `id`, `balance`, or `createdAt`; unknown properties are rejected.
 
 ### Success response
 
@@ -80,7 +81,9 @@ The client must not provide fields such as `id`, `balance`, or `createdAt`. Unkn
 }
 ```
 
-**HTTP Status: `400 Bad Request` — Unsupported field**
+A name longer than 100 characters returns the message `Account name cannot exceed 100 characters.`
+
+**HTTP Status: `400 Bad Request` — Unsupported field or malformed JSON**
 
 Example request:
 
@@ -91,7 +94,7 @@ Example request:
 }
 ```
 
-Expected outcome: the request is rejected because `balance` is not an accepted field in the account creation request.
+The request is rejected because `balance` is not an accepted field in the account creation request.
 
 ```json
 {
@@ -129,11 +132,9 @@ Retrieves the details of an existing account.
 }
 ```
 
-### Error response
+### Error responses
 
-**HTTP Status: `404 Not Found`**
-
-Returned when the requested account does not exist, assuming the service maps missing accounts to a not-found exception.
+**HTTP Status: `404 Not Found`** — the account does not exist.
 
 ```json
 {
@@ -141,6 +142,17 @@ Returned when the requested account does not exist, assuming the service maps mi
     "status": 404,
     "error": "Not Found",
     "message": "Account not found with ID: 999"
+}
+```
+
+**HTTP Status: `400 Bad Request`** — the `id` is not a number (for example `/api/v1/accounts/abc`).
+
+```json
+{
+    "timestamp": "2026-10-29T12:37:50.1200000",
+    "status": 400,
+    "error": "Bad Request",
+    "message": "Invalid value provided for parameter 'accountId'."
 }
 ```
 
@@ -171,9 +183,7 @@ Retrieves the current balance of an existing account.
 
 ### Error response
 
-**HTTP Status: `404 Not Found`**
-
-Returned when the specified account does not exist.
+**HTTP Status: `404 Not Found`** — the specified account does not exist.
 
 ```json
 {
@@ -212,7 +222,7 @@ Creates a credit or debit transaction for a specific account.
 | Field | Type | Required | Validation |
 |---|---|---|---|
 | `type` | String | Yes | Must be `CREDIT` or `DEBIT` |
-| `amount` | Number | Yes | Must be greater than zero; maximum two decimal places |
+| `amount` | Number | Yes | Must be greater than zero; at most 17 integer digits and 2 decimal places |
 | `description` | String | No | Maximum 255 characters |
 | `referenceId` | String | Yes | Must not be blank; maximum 100 characters |
 
@@ -232,11 +242,26 @@ Creates a credit or debit transaction for a specific account.
 }
 ```
 
+### Idempotent retries
+
+The `referenceId` acts as an idempotency key. It is unique **per account**: the same `referenceId` may be used on different accounts.
+
+| Situation | Response |
+|---|---|
+| `referenceId` not used before on this account | `201 Created` with the new ledger entry |
+| Same `referenceId` and an **identical** request | `201 Created` with the **original** ledger entry (same `id` and same `balanceAfterTransaction`). The balance is not changed again. |
+| Same `referenceId` but a **different** request | `409 Conflict` |
+| An earlier attempt with this `referenceId` failed (for example insufficient funds) | The failed attempt left no record, so the retry is processed normally |
+
+A request is **identical** when `type`, `amount` and `description` all match the stored entry. Amounts are compared by value (`50.0` equals `50.00`). A missing `description` and an empty one are different.
+
+A replay is returned even if the balance has since changed, so a retried debit that succeeded earlier is not rejected for insufficient funds.
+
 ### Error responses
 
 **HTTP Status: `400 Bad Request` — Invalid request**
 
-Example: zero or negative amount, missing required fields, invalid transaction type, or amount with more than two decimal places.
+Examples: zero or negative amount, missing required fields, invalid transaction type, or an amount with more than two decimal places.
 
 ```json
 {
@@ -258,20 +283,7 @@ Example: zero or negative amount, missing required fields, invalid transaction t
 }
 ```
 
-**HTTP Status: `422 Unprocessable Entity` — Insufficient funds**
-
-Example: attempting to debit `120.00` when the available balance is `0.00`.
-
-```json
-{
-    "timestamp": "2026-10-29T12:39:07.1490375",
-    "status": 422,
-    "error": "Unprocessable Entity",
-    "message": "Insufficient funds. Available Balance: 640.00, requested amount: 1000"
-}
-```
-
-**Duplicate reference**
+**HTTP Status: `409 Conflict` — `referenceId` already used by a different request**
 
 ```json
 {
@@ -282,11 +294,24 @@ Example: attempting to debit `120.00` when the available balance is `0.00`.
 }
 ```
 
+**HTTP Status: `422 Unprocessable Entity` — Insufficient funds**
+
+Example: attempting to debit `1000` when the available balance is `640.00`.
+
+```json
+{
+    "timestamp": "2026-10-29T12:39:07.1490375",
+    "status": 422,
+    "error": "Unprocessable Entity",
+    "message": "Insufficient funds. Available Balance: 640.00, requested amount: 1000"
+}
+```
+
 ---
 
 ## 6. Get Transaction History
 
-Retrieves paginated transaction history for an account, with optional filtering by transaction type.
+Retrieves paginated transaction history for an account, with optional filtering by transaction type. Entries are returned newest first.
 
 **Endpoint:** `GET /api/v1/accounts/{id}/transactions`
 
@@ -362,9 +387,7 @@ The example shows the response structure. The actual transactions and pagination
 
 **HTTP Status: `400 Bad Request` — Invalid pagination**
 
-Example request:
-
-`GET /api/v1/accounts/3/transactions?page=-1`
+Example request: `GET /api/v1/accounts/3/transactions?page=-1`
 
 ```json
 {
@@ -375,11 +398,7 @@ Example request:
 }
 ```
 
-**HTTP Status: `400 Bad Request` — Invalid pagination**
-
-Example request:
-
-`GET /api/v1/accounts/3/transactions?pageSize=-1`
+Example request: `GET /api/v1/accounts/3/transactions?pageSize=-1` (or `0`)
 
 ```json
 {
@@ -390,11 +409,11 @@ Example request:
 }
 ```
 
-**HTTP Status: `400 Bad Request` — Invalid Transaction Type**
+A `pageSize` above 100 returns `400 Bad Request` with the message `page size cannot exceed 100`.
 
-Example request:
+**HTTP Status: `400 Bad Request` — Invalid transaction type**
 
-`GET /api/v1/accounts/3/transactions?type=CRED`
+Example request: `GET /api/v1/accounts/3/transactions?type=CRED`
 
 ```json
 {
@@ -405,10 +424,7 @@ Example request:
 }
 ```
 
-
 **HTTP Status: `404 Not Found` — Account does not exist**
-
-If the service checks account existence before returning transaction history, a missing account should produce a not-found response.
 
 ```json
 {
@@ -442,14 +458,14 @@ Transfers money from one existing account to another.
 | Field | Type | Required | Validation |
 |---|---|---|---|
 | `fromAccountId` | Long | Yes | Source account ID |
-| `toAccountId` | Long | Yes | Destination account ID |
-| `amount` | Number | Yes | Must be greater than zero; maximum two decimal places |
+| `toAccountId` | Long | Yes | Destination account ID; must differ from `fromAccountId` |
+| `amount` | Number | Yes | Must be greater than zero; at most 17 integer digits and 2 decimal places |
 | `referenceId` | String | Yes | Must not be blank; maximum 100 characters |
 | `description` | String | No | Maximum 255 characters |
 
 ### Success response
 
-**HTTP Status:** `201 Created` *(confirm the status configured by your controller)*
+**HTTP Status:** `201 Created`
 
 ```json
 {
@@ -462,13 +478,27 @@ Transfers money from one existing account to another.
 }
 ```
 
-The response `referenceId` should match the request's `referenceId` when the service returns the submitted reference unchanged.
+A successful transfer writes a `DEBIT` entry on the source account and a `CREDIT` entry on the destination account with the same `referenceId`. Both balance updates and both entries are committed together or not at all.
+
+### Idempotent retries
+
+The `referenceId` acts as an idempotency key for transfers.
+
+| Situation | Response |
+|---|---|
+| `referenceId` not used before on either account | `201 Created`, the transfer is processed |
+| Same `referenceId` and an **identical** transfer | `201 Created` with the original result. No money moves again. |
+| Same `referenceId` but a **different** request (different amount, description, destination, or opposite direction) | `409 Conflict` |
+| `referenceId` already used on either account by an ordinary transaction | `409 Conflict` |
+| An earlier attempt with this `referenceId` failed (for example insufficient funds) | The failed attempt left no record, so the retry is processed normally |
+
+A transfer is **identical** when `fromAccountId`, `toAccountId`, `amount` and `description` all match the original. A replay is returned even if the source account can no longer afford the transfer.
 
 ### Error responses
 
 **HTTP Status: `400 Bad Request` — Invalid request**
 
-Examples include a missing required field, an invalid amount, or a request with identical source and destination account IDs if this condition is mapped to `400`.
+Examples: a missing required field, an invalid amount, or identical source and destination accounts.
 
 ```json
 {
@@ -481,12 +511,25 @@ Examples include a missing required field, an invalid amount, or a request with 
 
 **HTTP Status: `404 Not Found` — Source or destination account does not exist**
 
+If both accounts are missing, the error names the account with the lower ID.
+
 ```json
 {
   "timestamp": "2026-10-29T12:00:00",
   "status": 404,
   "error": "Not Found",
-  "message": "Account not found With ID: 999"
+  "message": "Account not found with ID: 999"
+}
+```
+
+**HTTP Status: `409 Conflict` — `referenceId` already used by a different request**
+
+```json
+{
+    "timestamp": "2026-10-29T12:42:54.9214205",
+    "status": 409,
+    "error": "Conflict",
+    "message": "Reference ID already exists: TRANSFER-1004"
 }
 ```
 
@@ -501,40 +544,42 @@ Examples include a missing required field, an invalid amount, or a request with 
 }
 ```
 
-**Duplicate reference**
-
-If the reference is already used for either account involved in the transfer, the request should be rejected according to the implemented duplicate-reference rules. Confirm the actual HTTP status and response body.
-
-```json
-{
-    "timestamp": "2026-10-29T12:42:54.9214205",
-    "status": 409,
-    "error": "Conflict",
-    "message": "Reference ID already exists: TRANSFER-1004"
-}
-```
-
-A failed transfer should not leave only one account updated. Both account balance changes and both ledger entries should be committed or rolled back together.
+A failed transfer never leaves only one account updated.
 
 ---
 
-## 8. General Error Scenarios
+## 8. Idempotency Summary
 
-| Scenario | Expected HTTP status | Notes |
+Applies to `POST /api/v1/accounts/{id}/transactions` and `POST /api/v1/transfer`.
+
+1. The client chooses the `referenceId` and should reuse it when retrying the same request, for example after a timeout.
+2. A retry of a request that already succeeded returns the original result and does not change any balance.
+3. The same `referenceId` with a different request returns `409 Conflict`.
+4. Requests that failed leave no record and can be retried with the same `referenceId`.
+5. Identical requests sent at the same time are safe: the account lock makes one go first and the others receive the original result.
+6. A `referenceId` is unique per account, not globally.
+
+---
+
+## 9. General Error Scenarios
+
+| Scenario | HTTP status | Notes |
 |---|---|---|
-| Invalid request body | `400 Bad Request` | Bean validation or JSON deserialization failure |
-| Invalid pagination | `400 Bad Request` | Negative page or page size outside the allowed range |
-| Account not found | `404 Not Found` | Depends on service and exception-handler implementation |
-| Insufficient funds | `422 Unprocessable Entity` | Observed application response |
-| Duplicate reference | Verify implementation | Depends on the configured exception mapping |
-| Unexpected server error | `500 Internal Server Error` | Unexpected failure not mapped to a more specific status |
+| Invalid request body or failed validation | `400 Bad Request` | Bean validation or JSON deserialization failure, including unknown fields |
+| Invalid pagination or transaction type | `400 Bad Request` | Negative page or page size outside 1-100; type other than `CREDIT`/`DEBIT` |
+| Transfer to the same account | `400 Bad Request` | Source and destination must differ |
+| Non-numeric ID in the path | `400 Bad Request` | For example `/api/v1/accounts/abc` |
+| Account not found | `404 Not Found` | |
+| `referenceId` reused by a different request | `409 Conflict` | See section 8 |
+| Insufficient funds | `422 Unprocessable Entity` | |
+| Unexpected server error | `500 Internal Server Error` | Failure not mapped to a more specific status |
 
-## 9. Important Notes
+## 10. Important Notes
 
 1. Account and transaction IDs are generated by the application/database; clients should not supply them when creating records.
 2. The transaction `referenceId` is supplied by the client and is distinct from the generated transaction ID.
-3. Amounts must be positive and should not have more than two decimal places.
-4. Transaction history supports optional type filtering and pagination.
+3. Amounts must be positive and must not have more than two decimal places.
+4. Transaction history supports optional type filtering and pagination, newest entries first.
 5. Transfers create a debit entry for the source account and a credit entry for the destination account.
-6. Transfer processing is intended to update both account balances and create both ledger entries atomically.
-7. Exact error status codes and message text are determined by the application's validation and exception-handling implementation.
+6. Transfer processing updates both account balances and creates both ledger entries atomically.
+7. Balance-changing operations lock the affected accounts, so concurrent requests cannot overdraw an account. Transfers lock accounts in ascending ID order to avoid deadlocks.

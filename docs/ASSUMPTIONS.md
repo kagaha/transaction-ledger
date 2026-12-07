@@ -22,24 +22,36 @@
 9. The transaction description is optional and cannot exceed 255 characters.
 10. The `referenceId` is provided by the client and is separate from the automatically generated transaction ID.
 
-## 3. Reference ID and Duplicate Prevention
+## 3. Reference ID, Duplicate Prevention and Idempotency
 
 1. A transaction reference ID must not be blank and cannot exceed 100 characters.
-2. Duplicate transaction references are rejected according to the application's reference validation rules.
-3. For regular account transactions, the duplicate check is performed using the account ID and reference ID.
-4. During a transfer, the reference ID is checked against transactions associated with both the source and destination accounts.
+2. A reference ID is unique **per account**. The same reference ID may be used on different accounts. The database enforces this with a unique `(account_id, reference_id)` constraint.
+3. The reference ID works as an idempotency key for credit/debit transactions and for transfers.
+4. When a request arrives with a reference ID that already exists on the account:
+   - If the request is **identical** to the stored entry, the original result is returned and nothing changes.
+   - If the request is **different**, it is rejected with `409 Conflict`.
+5. For a credit/debit transaction, "identical" means the same `type`, `amount` and `description`. Amounts are compared by value, so `50.0` equals `50.00`. A missing description and an empty description are different.
+6. For a transfer, "identical" means the same source account, destination account, `amount` and `description`. During a transfer the reference ID is looked up on both the source and the destination account.
+7. A transfer's reference ID reused in the opposite direction, or already used by an ordinary transaction on either account, is a different request and is rejected with `409 Conflict`.
+8. A replay returns the **original** result, including the original `balanceAfterTransaction`, even if the balance has changed since. A replay is also returned if the account could no longer afford the original debit or transfer.
+9. The replay check happens before the insufficient-funds check.
+10. A request that failed (for example with insufficient funds or an unknown account) is rolled back and leaves no record, so it is not remembered. The same reference ID can be used again for a later attempt.
+11. Transfer entries and ordinary transactions share one reference space per account. An ordinary transaction that matches a transfer's entry on reference ID, type, amount and description is treated as a replay of it.
+12. Identical requests sent at the same time are safe: the account lock makes one request go first, and the others then find it and receive the original result.
+13. Replayed requests keep the original HTTP status (`201 Created`).
 
-The reference ID is therefore not the same as the database-generated transaction ID.
+The reference ID is not the same as the database-generated transaction ID.
 
 ## 4. Transaction History and Pagination
 
 1. Transaction history is retrieved for a specific account.
 2. Transaction history can optionally be filtered by transaction type: `CREDIT` or `DEBIT`.
-3. Pagination uses zero-based page numbering, meaning the first page is page `0`.
-4. The default page number is `0`.
-5. The default page size is `10`.
-6. The minimum page size is `1`, and the maximum page size is `100`.
-7. The history response includes pagination metadata such as total elements, total pages, and whether previous or next pages exist.
+3. Entries are returned newest first (by creation time, then by ID).
+4. Pagination uses zero-based page numbering, meaning the first page is page `0`.
+5. The default page number is `0`.
+6. The default page size is `10`.
+7. The minimum page size is `1`, and the maximum page size is `100`.
+8. The history response includes pagination metadata such as total elements, total pages, and whether previous or next pages exist.
 
 ## 5. Money Transfers
 
@@ -47,38 +59,49 @@ The reference ID is therefore not the same as the database-generated transaction
 2. The source and destination accounts must be different.
 3. The transfer amount must be greater than zero and may contain a maximum of two decimal places.
 4. The source account must have sufficient funds to complete the transfer.
-5. A successful transfer creates two ledger entries:
+5. A successful transfer creates two ledger entries with the same reference ID:
    - A `DEBIT` transaction for the source account.
    - A `CREDIT` transaction for the destination account.
 6. The source account balance decreases by the transfer amount, while the destination account balance increases by the same amount.
-7. Both account balance updates and both ledger entries are intended to be committed together in a single database transaction.
-8. If the transfer fails, the database transaction should roll back so that a partial transfer is not committed.
-9. Account rows are locked in ascending account ID order to reduce the likelihood of deadlocks when concurrent transfers involve the same accounts.
+7. Both account balance updates and both ledger entries are committed together in a single database transaction.
+8. If the transfer fails, the database transaction is rolled back so that a partial transfer is not committed.
+9. Account rows are locked in ascending account ID order, regardless of the transfer direction, to prevent deadlocks when concurrent transfers involve the same accounts.
 10. The transfer response includes the source account ID, destination account ID, amount, reference ID, status, and message.
-11. In the current implementation, the transfer description is recorded on the source account's debit entry. The destination account's credit entry is created with a `null` description.
+11. The transfer description is recorded on the source account's debit entry. The destination account's credit entry is created with a `null` description.
+12. If both accounts are missing, the error reports the account with the lower ID, because that account is looked up first.
 
-## 6. Validation and Error Handling
+## 6. Concurrency
+
+1. Before an account's balance is read for a credit, debit or transfer, the account row is locked with a pessimistic write lock (`SELECT ... FOR UPDATE`).
+2. Requests that affect the same account are therefore processed one after another, so concurrent requests cannot overdraw an account or overwrite each other's balance update.
+3. Requests that affect different accounts do not wait for each other.
+4. The database adds a second line of defence: `CHECK (balance >= 0)`, `CHECK (amount > 0)`, and a unique `(account_id, reference_id)` constraint.
+5. These properties are verified by integration tests that run many threads against a real MySQL database.
+
+## 7. Validation and Error Handling
 
 1. Request payloads are validated before business operations are performed.
-2. Invalid fields, missing required values, and invalid amounts are rejected.
-3. Requests containing unsupported JSON properties are intended to be rejected when strict JSON deserialization is enabled.
-4. Requests for accounts that do not exist should be rejected by the relevant service operation.
-5. Insufficient-funds errors use HTTP `422 Unprocessable Entity` in the observed implementation.
-6. Other error status codes and response messages follow the application's configured exception handling.
+2. Invalid fields, missing required values, and invalid amounts are rejected with `400 Bad Request`.
+3. Requests containing unsupported JSON properties are rejected with `400 Bad Request`.
+4. Requests for accounts that do not exist are rejected with `404 Not Found`.
+5. Insufficient funds are reported with `422 Unprocessable Entity`.
+6. A reference ID reused by a different request is reported with `409 Conflict`.
+7. All errors use one structure: `timestamp`, `status`, `error` and `message`.
 
-## 7. Database and Configuration
+## 8. Database and Configuration
 
 1. MySQL is used as the application's persistent database.
 2. Flyway manages database schema migrations.
 3. Migration scripts are maintained under `src/main/resources/db/migration/`.
-4. Database connection details are configured in `src/main/resources/application.yml`.
-5. Developers must configure their own local MySQL credentials before running the application.
-6. Database passwords and other sensitive credentials should not be committed to version control.
+4. Database connection settings are in `src/main/resources/application.yaml`. The username comes from the `DB_USERNAME` environment variable (default `root`) and the password from `DB_PASSWORD`, which has no default.
+5. Hibernate runs with `ddl-auto: validate`. It checks the entities against the Flyway-created tables at startup and never changes the schema itself.
+6. Database passwords and other sensitive credentials must not be committed to version control.
+7. Integration tests use a temporary MySQL container started by Testcontainers and do not use the local database or `DB_PASSWORD`. Docker is required to run them.
 
-## 8. Scope and Limitations
+## 9. Scope and Limitations
 
 1. The application implements account management, credit and debit transactions, transaction history, and account-to-account transfers.
-2. Authentication, authorization, and user-specific access control are outside the current scope unless separately implemented.
-3. The reference ID checks provide duplicate prevention within the implemented validation rules; they should not be assumed to provide globally unique transfer idempotency.
-4. The API is intended to maintain consistent account balances and ledger entries through transactional database operations.
-
+2. Authentication, authorization, and user-specific access control are outside the current scope.
+3. Idempotency is based on the client-supplied reference ID within the scope described in section 3. The application does not generate idempotency keys and does not expire them.
+4. All amounts are in a single implicit currency; multi-currency support is not implemented.
+5. The API is intended to maintain consistent account balances and ledger entries through transactional database operations.
