@@ -16,6 +16,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.Objects;
+import java.util.Optional;
 
 @Service
 public class TransferService {
@@ -55,9 +57,19 @@ public class TransferService {
         Account fromAccount = fromId.equals(firstId) ? firstAccount : secondAccount;
         Account toAccount = toId.equals(firstId) ? firstAccount : secondAccount;
 
-        // Prevent the same reference being reused from either account.
-        if(transactionRepository.existsByAccountIdAndReferenceId(fromId, referenceId) || transactionRepository.existsByAccountIdAndReferenceId(toId,referenceId)){
-            throw  new DuplicateReferenceException(referenceId);
+        // Idempotency: has this exact transfer already been processed?
+        Optional<LedgerTransactions> existingDebit =
+                transactionRepository.findByAccountIdAndReferenceId(fromId, referenceId);
+        Optional<LedgerTransactions> existingCredit =
+                transactionRepository.findByAccountIdAndReferenceId(toId, referenceId);
+
+        if (existingDebit.isPresent() || existingCredit.isPresent()) {
+            if (isSameTransfer(existingDebit, existingCredit, amount, description)) {
+                // A retry of a transfer that already succeeded: return the original result, move no money.
+                return completedResponse(fromId, toId, existingDebit.get().getAmount(), referenceId);
+            }
+            // Same reference, but a different request.
+            throw new DuplicateReferenceException(referenceId);
         }
 
         BigDecimal fromBalance = fromAccount.getBalance();
@@ -106,5 +118,27 @@ public class TransferService {
                 referenceId,
                 "COMPLETED",
                 "Transfer completed successfully");
+    }
+
+
+    private boolean isSameTransfer(Optional<LedgerTransactions> debit,
+                                   Optional<LedgerTransactions> credit,
+                                   BigDecimal amount,
+                                   String description) {
+        if (debit.isEmpty() || credit.isEmpty()) {
+            return false;
+        }
+        LedgerTransactions d = debit.get();
+        LedgerTransactions c = credit.get();
+        return d.getType() == TransactionType.DEBIT
+                && c.getType() == TransactionType.CREDIT
+                && d.getAmount().compareTo(amount) == 0
+                && c.getAmount().compareTo(amount) == 0
+                && Objects.equals(d.getDescription(), description);
+    }
+
+    private TransferResponse completedResponse(Long fromId, Long toId, BigDecimal amount, String referenceId) {
+        return new TransferResponse(fromId, toId, amount, referenceId,
+                "COMPLETED", "Transfer completed successfully");
     }
 }

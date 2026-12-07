@@ -14,6 +14,7 @@ import java.time.LocalDateTime;
 public class Account {
 
     @Id
+
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private long id;
 
@@ -32,4 +33,5 @@ public class Account {
     public Account(String name) {
         this.name = name;
     }
+
 }

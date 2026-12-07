@@ -8,6 +8,8 @@ import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.stereotype.Repository;
 
+import java.util.Optional;
+
 @Repository
 public interface TransactionRepository extends JpaRepository<LedgerTransactions, Long> {
 
@@ -16,4 +18,6 @@ public interface TransactionRepository extends JpaRepository<LedgerTransactions,
     Page<LedgerTransactions> findByAccountId(Long accountId, Pageable pageable);
 
     Page<LedgerTransactions> findByAccountIdAndType(Long accountId, TransactionType type, Pageable pageable);
+
+    Optional<LedgerTransactions> findByAccountIdAndReferenceId(Long accountId, String referenceId);
 }

@@ -27,7 +27,6 @@ public class AccountService {
         }
 
         Account account = new Account(name.trim());
-
         return accountRepository.save(account);
     }
 

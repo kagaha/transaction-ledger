@@ -51,7 +51,6 @@ public class TransactionController {
                                                                             @RequestParam(required = false)TransactionType type,
                                                                             @RequestParam(defaultValue = "0") @Min(value =0,message ="Page must be zero or greater")
                                                                                 int page,
-
                                                                             @RequestParam(defaultValue = "10")
                                                                                 @Min(value=1, message ="Page size should be at least 1")
                                                                                 @Max(value =100, message ="page size cannot exceed 100")

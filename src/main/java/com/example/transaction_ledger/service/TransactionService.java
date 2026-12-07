@@ -17,6 +17,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.util.Objects;
+import java.util.Optional;
 
 @Service
 public class TransactionService {
@@ -38,8 +40,16 @@ public class TransactionService {
         Account account = accountRepository.findByIdForUpdate(accountId).
                 orElseThrow(()-> new AccountNotFoundException(accountId));
 
-        // Check the referenceId within this account.
-        if(transactionRepository.existsByAccountIdAndReferenceId(accountId, referenceId)){
+        // Idempotency: has this reference already been used on this account?
+        Optional<LedgerTransactions> existing =
+                transactionRepository.findByAccountIdAndReferenceId(accountId, referenceId);
+
+        if (existing.isPresent()) {
+            if (isSameRequest(existing.get(), type, amount, description)) {
+                // A retry of a request that already succeeded: return the original entry, change nothing.
+                return existing.get();
+            }
+            // Same reference, but a different request.
             throw new DuplicateReferenceException(referenceId);
         }
 
@@ -88,6 +98,13 @@ public class TransactionService {
         }
         return transactionRepository.findByAccountIdAndType(accountId, type, pageable);
 
+    }
+
+    private boolean isSameRequest(LedgerTransactions existing, TransactionType type,
+                                  BigDecimal amount, String description) {
+        return existing.getType() == type
+                && existing.getAmount().compareTo(amount) == 0
+                && Objects.equals(existing.getDescription(), description);
     }
 
 }
