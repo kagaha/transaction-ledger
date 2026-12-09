@@ -1,5 +1,7 @@
 # Transaction Ledger API
 
+[![CI](https://github.com/kagaha/transaction-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/kagaha/transaction-ledger/actions/workflows/ci.yml)
+
 ## 1. Overview
 
 The Transaction Ledger API is a RESTful backend application built using Spring Boot. It manages bank accounts, records credit and debit transactions, retrieves transaction history, and supports transfers between accounts.
