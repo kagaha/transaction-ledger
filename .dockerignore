@@ -1,5 +1,5 @@
 # Keep the Docker build context small and free of secrets
-target
+**/target
 .git
 .github
 .idea

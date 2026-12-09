@@ -10,14 +10,11 @@ WORKDIR /workspace
 # so changing source code does not re-download every dependency.
 COPY mvnw pom.xml ./
 COPY .mvn .mvn
+COPY ledger-service ledger-service
 RUN chmod +x mvnw
-RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q dependency:go-offline
 
-# Now copy the source and build. Tests are skipped here on purpose:
-# they need Docker (Testcontainers) and are run by the CI pipeline instead.
-COPY src src
-RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q package -DskipTests
-
+# Build only ledger-service (and anything it depends on). Tests run in CI, not here.
+RUN --mount=type=cache,target=/root/.m2 ./mvnw -B -q -pl ledger-service -am package -DskipTests
 # ============================================================
 # Stage 2: small runtime image (only a JRE, no Maven, no source code)
 # ============================================================
@@ -27,7 +24,7 @@ WORKDIR /app
 # Run as a non-root user
 RUN groupadd --system app && useradd --system --gid app --no-create-home app
 
-COPY --from=build /workspace/target/*.jar app.jar
+COPY --from=build /workspace/ledger-service/target/*.jar app.jar
 
 # Updates package lists, installs curl without optional dependencies, and removes cached package files to reduce image size.
 RUN apt-get update && apt-get install -y --no-install-recommends curl \

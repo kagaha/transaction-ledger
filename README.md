@@ -120,7 +120,7 @@ mvnw.cmd spring-boot:run
 On Linux or macOS:
 
 ```bash
-./mvnw spring-boot:run
+./mvnw -pl ledger-service spring-boot:run
 ```
 
 Flyway applies the database migrations when the application starts, provided the database connection succeeds.
