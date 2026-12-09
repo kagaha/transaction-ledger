@@ -18,12 +18,14 @@
     <name>transaction-ledger-parent</name>
     <description>Transaction ledger services</description>
 
+
     <properties>
         <java.version>21</java.version>
     </properties>
 
     <!-- The modules that make up the system. More are added in later steps. -->
     <modules>
+        <module>common-events</module>
         <module>ledger-service</module>
     </modules>
 </project>

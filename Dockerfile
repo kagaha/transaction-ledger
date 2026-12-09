@@ -11,6 +11,7 @@ WORKDIR /workspace
 COPY mvnw pom.xml ./
 COPY .mvn .mvn
 COPY ledger-service ledger-service
+COPY common-events common-events
 RUN chmod +x mvnw
 
 # Build only ledger-service (and anything it depends on). Tests run in CI, not here.
