@@ -29,6 +29,10 @@ RUN groupadd --system app && useradd --system --gid app --no-create-home app
 
 COPY --from=build /workspace/target/*.jar app.jar
 
+# Updates package lists, installs curl without optional dependencies, and removes cached package files to reduce image size.
+RUN apt-get update && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
 USER app
 EXPOSE 8080
 

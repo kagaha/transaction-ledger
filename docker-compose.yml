@@ -40,6 +40,12 @@ services:
       SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/transactiondb
       DB_USERNAME: ledger
       DB_PASSWORD: ${DB_PASSWORD}
+    healthcheck:
+      test: [ "CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness" ]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 40s
 
 volumes:
   mysql-data:
