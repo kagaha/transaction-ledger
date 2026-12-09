@@ -1,0 +1,11 @@
+# Keep the Docker build context small and free of secrets
+target
+.git
+.github
+.idea
+*.iml
+.vscode
+.env
+docs
+README.md
+HELP.md
