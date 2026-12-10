@@ -1,7 +1,9 @@
 package com.example.transaction_ledger.support;
 
 import com.example.transaction_ledger.repository.AccountRepository;
+import com.example.transaction_ledger.repository.OutboxEventRepository;
 import com.example.transaction_ledger.repository.TransactionRepository;
+import com.example.transaction_ledger.service.OutboxService;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -28,9 +30,13 @@ public abstract class AbstractIntegrationTest {
     @Autowired
     protected TransactionRepository transactionRepository;
 
+    @Autowired
+    protected OutboxEventRepository outboxEventRepository;
+
     // Every test starts with empty tables, so tests can't affect each other.
     @BeforeEach
     void cleanDatabase() {
+        outboxEventRepository.deleteAll();
         transactionRepository.deleteAll();   // child table first (foreign key)
         accountRepository.deleteAll();
     }

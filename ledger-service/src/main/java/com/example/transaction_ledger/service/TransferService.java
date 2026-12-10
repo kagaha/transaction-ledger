@@ -14,7 +14,7 @@ import com.example.transaction_ledger.repository.AccountRepository;
 import com.example.transaction_ledger.repository.TransactionRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
+import com.example.ledger.events.TransferCompletedEvent;
 import java.math.BigDecimal;
 import java.util.Objects;
 import java.util.Optional;
@@ -24,10 +24,12 @@ public class TransferService {
 
     private final AccountRepository accountRepository;
     private final TransactionRepository transactionRepository;
+    private final OutboxService outboxService;
 
-    public TransferService(AccountRepository accountRepository, TransactionRepository transactionRepository){
+    public TransferService(AccountRepository accountRepository, TransactionRepository transactionRepository, OutboxService outboxService){
         this.accountRepository = accountRepository;
         this.transactionRepository = transactionRepository;
+        this.outboxService = outboxService;
     }
 
     @Transactional
@@ -111,6 +113,11 @@ public class TransferService {
 
         transactionRepository.save(debit);
         transactionRepository.save(credit);
+
+        // Record the event in the SAME database transaction ("transactional outbox"):
+        // it is committed together with the transfer, or rolled back together with it.
+        outboxService.recordTransferCompleted(
+                TransferCompletedEvent.create(fromId, toId, amount, referenceId, description));
 
         return new TransferResponse(fromId,
                 toId,

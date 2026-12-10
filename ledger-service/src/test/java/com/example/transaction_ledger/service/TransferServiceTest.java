@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.example.ledger.events.TransferCompletedEvent;
 import com.example.transaction_ledger.dto.request.TransferRequest;
 import com.example.transaction_ledger.dto.response.TransferResponse;
 import com.example.transaction_ledger.entity.Account;
@@ -46,6 +47,9 @@ class TransferServiceTest {
 
     @Mock
     TransactionRepository transactionRepository;
+
+    @Mock
+    OutboxService outboxService;
 
     @InjectMocks
     TransferService transferService;
@@ -113,6 +117,12 @@ class TransferServiceTest {
         assertThat(response.amount()).isEqualByComparingTo("200.00");
         assertThat(response.referenceId()).isEqualTo("REF-T1");
         assertThat(response.status()).isEqualTo("COMPLETED");
+
+        ArgumentCaptor<TransferCompletedEvent> eventCaptor = ArgumentCaptor.forClass(TransferCompletedEvent.class);
+        verify(outboxService).recordTransferCompleted(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().fromAccountId()).isEqualTo(1L);
+        assertThat(eventCaptor.getValue().toAccountId()).isEqualTo(2L);
+        assertThat(eventCaptor.getValue().referenceId()).isEqualTo("REF-T1");
     }
 
     @Test
