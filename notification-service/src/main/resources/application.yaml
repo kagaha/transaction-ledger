@@ -1,0 +1,46 @@
+server:
+  port: 8081
+
+spring:
+  application:
+    name: notification-service
+
+  # This service has its OWN database. It never reads the ledger's tables.
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:mysql://localhost:3307/notificationdb}
+    username: ${DB_USERNAME:ledger}
+    password: ${DB_PASSWORD}          # no default on purpose: never put a real password in the repo
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate              # Flyway owns the schema; Hibernate only checks it matches
+
+  flyway:
+    enabled: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+    consumer:
+      group-id: notification-service
+      auto-offset-reset: earliest     # a brand-new consumer group starts from the oldest message
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    producer:                         # only used to publish failed messages to the dead-letter topic
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+notification:
+  # Time zone used when writing the date into the message text
+  display-zone: Asia/Kolkata

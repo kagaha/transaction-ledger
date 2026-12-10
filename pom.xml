@@ -27,5 +27,6 @@
     <modules>
         <module>common-events</module>
         <module>ledger-service</module>
+        <module>notification-service</module>
     </modules>
 </project>

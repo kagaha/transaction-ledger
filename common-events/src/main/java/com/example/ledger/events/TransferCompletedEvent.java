@@ -1,5 +1,7 @@
 package com.example.ledger.events;
 
+import jdk.jfr.Enabled;
+
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.Objects;

@@ -43,10 +43,12 @@ jobs:
           if-no-files-found: ignore
 
   docker:
-    name: Build Docker image
+    name: Build Docker image (${{matrix.service}})
     runs-on: ubuntu-latest
     needs: test                 # only runs if the tests passed
     timeout-minutes: 15
+    strategy:
+      matrix: [ledger-service, notification-service]
     steps:
       - name: Check out the code
         uses: actions/checkout@v4
@@ -59,6 +61,7 @@ jobs:
         with:
           context: .
           push: false
-          tags: transaction-ledger:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: SERVICE=${{ matrix.service }}
+          tags: ${{ matrix.service }}:ci
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
