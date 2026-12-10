@@ -11,7 +11,11 @@ import org.springframework.boot.testcontainers.service.connection.ServiceConnect
 import org.testcontainers.mysql.MySQLContainer;
 
 // DB_PASSWORD only needs to RESOLVE: the real connection details come from the container.
-@SpringBootTest(properties = "DB_PASSWORD=unused")
+// outbox.publisher.enabled=false stops the background publisher from running during tests.
+@SpringBootTest(properties = {
+        "DB_PASSWORD=unused",
+        "outbox.publisher.enabled=false"
+})
 public abstract class AbstractIntegrationTest {
 
     // ONE MySQL container for the whole test run, shared by every integration test class.
