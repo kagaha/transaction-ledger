@@ -48,7 +48,8 @@ jobs:
     needs: test                 # only runs if the tests passed
     timeout-minutes: 15
     strategy:
-      matrix: [ledger-service, notification-service]
+      matrix:
+        service: [ledger-service, notification-service]
     steps:
       - name: Check out the code
         uses: actions/checkout@v4
