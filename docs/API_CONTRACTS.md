@@ -4,9 +4,14 @@
 
 The Transaction Ledger API provides endpoints to manage accounts, perform credit and debit transactions, retrieve account balances and transaction history, and transfer money between accounts.
 
-**Base URL:** `http://localhost:8080`
+**Base URL:** `http://localhost:8080` (the `ledger-service`)
 
 **Content-Type:** `application/json`
+
+**Related documents**
+
+- Events published to Kafka after a transfer: [EVENTS.md](EVENTS.md)
+- Health and monitoring endpoints of both services: section 11 of this document
 
 ### Common conventions
 
@@ -16,6 +21,7 @@ The Transaction Ledger API provides endpoints to manage accounts, perform credit
 - Pagination is zero-based: the first page is `0`.
 - Monetary values are represented as JSON numbers.
 - Create-transaction and transfer requests are **idempotent by `referenceId`** (see section 8).
+- A completed transfer also produces a `TransferCompleted` event for other services (see section 7 and [EVENTS.md](EVENTS.md)). Account, transaction and history requests do not produce events.
 - Unknown JSON properties in a request body are rejected with `400 Bad Request`.
 
 ### Standard error response
@@ -480,6 +486,19 @@ Transfers money from one existing account to another.
 
 A successful transfer writes a `DEBIT` entry on the source account and a `CREDIT` entry on the destination account with the same `referenceId`. Both balance updates and both entries are committed together or not at all.
 
+### Event produced by a transfer
+
+In the **same database transaction**, the transfer also stores a `TransferCompleted` event in the `outbox_events` table. A background publisher sends it to Kafka shortly afterwards (normally within a second or two), and `notification-service` turns it into a debit and a credit notification email.
+
+| Situation | Event |
+|---|---|
+| A new transfer completes | Exactly one event is recorded |
+| A retry of an already completed transfer (idempotent replay) | **No** new event |
+| A transfer that fails (insufficient funds, unknown account, conflict) | **No** event, because the transaction rolls back |
+| Kafka or the mail server is down when the transfer is made | The transfer still returns `201 Created`. The event is delivered when the system recovers. |
+
+The HTTP response does not wait for Kafka or for the email. Event structure and delivery guarantees are described in [EVENTS.md](EVENTS.md).
+
 ### Idempotent retries
 
 The `referenceId` acts as an idempotency key for transfers.
@@ -583,3 +602,67 @@ Applies to `POST /api/v1/accounts/{id}/transactions` and `POST /api/v1/transfer`
 5. Transfers create a debit entry for the source account and a credit entry for the destination account.
 6. Transfer processing updates both account balances and creates both ledger entries atomically.
 7. Balance-changing operations lock the affected accounts, so concurrent requests cannot overdraw an account. Transfers lock accounts in ascending ID order to avoid deadlocks.
+8. A transfer records its `TransferCompleted` event in the same database transaction as the money movement, so there is never a completed transfer without an event, or an event without a completed transfer.
+9. Notifications are asynchronous. A successful `201 Created` response means the transfer is committed, not that the emails have already been sent.
+
+---
+
+## 11. Operational Endpoints
+
+These endpoints are for Docker, monitoring and troubleshooting. They are not part of the business API, return no account data, and need no request body.
+
+### Health (both services)
+
+| Service | Base URL |
+|---|---|
+| `ledger-service` | `http://localhost:8080` |
+| `notification-service` | `http://localhost:8081` |
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /actuator/health` | Overall status |
+| `GET /actuator/health/liveness` | Is the process alive? |
+| `GET /actuator/health/readiness` | Is the service ready to receive work? Used by the Docker Compose health checks. |
+
+**HTTP Status:** `200 OK` when healthy.
+
+```json
+{
+  "status": "UP",
+  "groups": ["liveness", "readiness"]
+}
+```
+
+`503 Service Unavailable` with `"status": "DOWN"` is returned when a dependency such as the database is unavailable. Health details are not exposed.
+
+### Resilience monitoring (`notification-service` only)
+
+| Endpoint | Purpose |
+|---|---|
+| `GET http://localhost:8081/actuator/circuitbreakers` | State of the `email` circuit breaker: `CLOSED` (normal), `OPEN` (mail server considered down, sending paused) or `HALF_OPEN` (testing whether it has recovered) |
+| `GET http://localhost:8081/actuator/retries` | Retry configuration and statistics for the `email` retry |
+
+Example (abridged):
+
+```json
+{
+  "circuitBreakers": {
+    "email": {
+      "state": "CLOSED",
+      "failureRateThreshold": "50.0%",
+      "bufferedCalls": 0,
+      "failedCalls": 0,
+      "notPermittedCalls": 0
+    }
+  }
+}
+```
+
+No other actuator endpoints are exposed.
+
+### Swagger UI (`ledger-service` only)
+
+- Interactive documentation: `http://localhost:8080/swagger-ui.html`
+- OpenAPI specification: `http://localhost:8080/v3/api-docs`
+
+`notification-service` has no business HTTP API. It is driven entirely by Kafka messages.

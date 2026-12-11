@@ -31,16 +31,63 @@ spring:
       value-serializer: org.apache.kafka.common.serialization.StringSerializer
       acks: all
 
+  # Email. Locally this is Mailpit (a fake mail server, web inbox at http://localhost:8025).
+  mail:
+    host: ${MAIL_HOST:localhost}
+    port: ${MAIL_PORT:1025}
+    properties:
+      mail:
+        smtp:
+          auth: false
+          # Timeouts matter: without them a dead mail server could make every send hang for minutes.
+          connectiontimeout: 2000
+          timeout: 3000
+          writetimeout: 3000
+
 management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health,circuitbreakers,retries
   endpoint:
     health:
       probes:
         enabled: true
+  health:
+    mail:
+      enabled: false                  # a mail outage must not mark the whole service as DOWN
 
 notification:
   # Time zone used when writing the date into the message text
   display-zone: Asia/Kolkata
+  mail:
+    from: no-reply@ledger.example.com
+  dispatcher:
+    enabled: true                     # switched off in tests that do not want emails sent
+    fixed-delay-ms: 2000              # how often unsent notifications are picked up
+    max-attempts: 5                   # after this many failed rounds the notification becomes FAILED
+
+# Resilience4j protects the one call that goes to another system: sending the email.
+resilience4j:
+  retry:
+    instances:
+      email:
+        max-attempts: 3               # the first try plus 2 retries
+        wait-duration: 500ms
+        enable-exponential-backoff: true
+        exponential-backoff-multiplier: 2
+        retry-exceptions:
+          - org.springframework.mail.MailSendException
+        ignore-exceptions:
+          # When the circuit is open, do not retry: failing fast is the whole point
+          - io.github.resilience4j.circuitbreaker.CallNotPermittedException
+  circuitbreaker:
+    instances:
+      email:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 6
+        minimum-number-of-calls: 3          # the default is 100, which a small service would never reach
+        failure-rate-threshold: 50          # open when half of the recent calls failed
+        wait-duration-in-open-state: 15s    # stay open this long, then let a few test calls through
+        permitted-number-of-calls-in-half-open-state: 2
+        automatic-transition-from-open-to-half-open-enabled: true

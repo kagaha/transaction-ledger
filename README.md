@@ -1,277 +1,278 @@
-# Transaction Ledger API
+# Transaction Ledger
 
 [![CI](https://github.com/kagaha/transaction-ledger/actions/workflows/ci.yml/badge.svg)](https://github.com/kagaha/transaction-ledger/actions/workflows/ci.yml)
 
-## 1. Overview
+An event-driven money-transfer backend built with Spring Boot. A **ledger service** keeps accounts and transactions consistent under concurrent use and retries. A separate **notification service** reacts to completed transfers through Kafka and sends emails.
 
-The Transaction Ledger API is a RESTful backend application built using Spring Boot. It manages bank accounts, records credit and debit transactions, retrieves transaction history, and supports transfers between accounts.
+## Highlights
 
-The application uses MySQL for persistent storage, Spring Data JPA for database operations, and Flyway for database schema migrations. Balance-changing operations are safe under concurrent use (row-level locking) and safe to retry (idempotent by `referenceId`).
+- **Safe with money:** pessimistic row locks, ordered locking to avoid deadlocks, and database constraints, verified by multi-threaded tests against a real MySQL.
+- **Safe to retry:** idempotent by client-supplied `referenceId`. A retry returns the original result, and a conflicting reuse returns `409`.
+- **Reliable events:** the transactional outbox pattern, so a transfer and its event are committed together, and no event is lost if Kafka is down.
+- **Resilient consumer:** duplicate-safe processing, retries with backoff, and a dead-letter topic.
+- **Protected remote call:** Resilience4j retry and circuit breaker around email sending.
+- **One command to run:** Docker Compose starts both services, MySQL, Kafka, a Kafka web UI and a fake mail server.
+- **Tested at every level:** unit, web-layer, and integration tests with real MySQL, Kafka and SMTP in Docker (Testcontainers), run by GitHub Actions on every push.
 
-## 2. Technologies Used
+## Architecture
 
-- **Java:** 21
-- **Spring Boot:** 4.1.2
-- **Build Tool:** Maven
-- **Database:** MySQL
-- **ORM:** Spring Data JPA / Hibernate
-- **Database Migrations:** Flyway
-- **Validation:** Jakarta Bean Validation
-- **API Style:** REST
-- **API Documentation:** Springdoc OpenAPI (Swagger UI)
-- **Testing:** JUnit 5, Mockito, AssertJ, Spring MockMvc, Testcontainers (MySQL)
-
-## 3. Prerequisites
-
-Install the following software before running the application:
-
-- Java Development Kit (JDK) 21
-- MySQL Server
-- Maven, or use the Maven Wrapper included in the project
-- Git, if cloning the repository
-- Docker, **only to run the integration tests** (the tests start a temporary MySQL container; no local database is needed for them)
-
-Verify your Java installation:
-
-```bash
-java -version
+```mermaid
+flowchart LR
+    Client([Client / Swagger UI]) -->|REST| L[ledger-service :8080]
+    L --> LDB[(MySQL<br/>transactiondb)]
+    L -->|outbox publisher| K{{Kafka<br/>ledger.transfer-completed.v1}}
+    K --> N[notification-service :8081]
+    K -.->|failed messages| DLT{{Dead-letter topic}}
+    N --> NDB[(MySQL<br/>notificationdb)]
+    N -->|SMTP, retry + circuit breaker| M[Mail server<br/>Mailpit locally]
 ```
 
-Verify your Maven installation, if Maven is installed separately:
+1. A client calls `POST /api/v1/transfer`.
+2. `ledger-service` moves the money and, **in the same database transaction**, stores a `TransferCompleted` event in an outbox table. It then returns `201 Created`.
+3. A background publisher sends the outbox rows to Kafka.
+4. `notification-service` consumes the event, stores a debit and a credit notification (ignoring duplicates), and emails both accounts.
 
-```bash
-mvn -version
-```
+More detail, sequence diagram, failure behaviour and design decisions: [Architecture](docs/ARCHITECTURE.md).
 
-## 4. Clone the Repository
+## Technology
 
-Clone the project repository and navigate to the project directory.
+| Area | Technology |
+|---|---|
+| Language, framework | Java 21, Spring Boot 4.1.2, Maven (multi-module) |
+| Persistence | MySQL 8.4, Spring Data JPA / Hibernate, Flyway |
+| Messaging | Apache Kafka (KRaft mode), Spring for Apache Kafka |
+| Resilience | Resilience4j (retry, circuit breaker) |
+| API docs | Springdoc OpenAPI (Swagger UI) |
+| Monitoring | Spring Boot Actuator (health, circuit breaker state) |
+| Testing | JUnit 5, Mockito, AssertJ, Spring MockMvc, Testcontainers (MySQL, Kafka, Mailpit), Awaitility |
+| Packaging, CI | Docker (multi-stage build), Docker Compose, GitHub Actions |
+| Local tools | Kafka UI, Mailpit (fake SMTP server with a web inbox) |
+
+## Quick start (Docker Compose)
+
+### Prerequisites
+
+- Docker Desktop (or Docker Engine with the Compose plugin)
+- Git
+
+Java and Maven are **not** needed to run the system this way. The images are built inside Docker.
+
+### Steps
 
 ```bash
 git clone https://github.com/kagaha/transaction-ledger.git
 cd transaction-ledger
+
+cp .env.example .env          # Windows: copy .env.example .env
+# open .env and replace the placeholder DB_PASSWORD with a password of your choice
+
+docker compose up --build
 ```
 
-## 5. Database Setup
+The first build takes a few minutes. Wait until both services report healthy (`docker compose ps`).
 
-### Step 1: Start MySQL
+| What | Address |
+|---|---|
+| Ledger API and Swagger UI | http://localhost:8080/swagger-ui.html |
+| Mailpit (all emails arrive here) | http://localhost:8025 |
+| Kafka UI (topics and messages) | http://localhost:8085 |
+| Notification service health | http://localhost:8081/actuator/health |
+| MySQL (for a database tool) | `localhost:3307`, user `ledger`, password from `.env` |
 
-Ensure that your local MySQL server is running.
+Stop with `Ctrl+C`, then `docker compose down`. Add `-v` to delete the stored databases as well.
 
-### Step 2: Create the Database
+### Try it
 
-Log in to MySQL using your local MySQL credentials and execute:
-
-```sql
-CREATE DATABASE transactiondb;
-```
-
-The database name must match the datasource URL in `src/main/resources/application.yaml`. If you use a different name, create that database instead and update the URL.
-
-### Step 3: Provide Database Credentials
-
-Credentials are **not** stored in the repository. `application.yaml` reads them from environment variables:
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `DB_USERNAME` | No | `root` | MySQL username |
-| `DB_PASSWORD` | **Yes** | none | MySQL password |
-
-Set them in the same terminal before starting the application.
-
-Windows (PowerShell):
-
-```powershell
-$env:DB_USERNAME = "your_mysql_username"
-$env:DB_PASSWORD = "your_mysql_password"
-```
-
-Linux or macOS:
+The easiest way is Swagger UI. With `curl` (Linux, macOS, Git Bash), on a fresh database:
 
 ```bash
-export DB_USERNAME=your_mysql_username
-export DB_PASSWORD=your_mysql_password
+# two accounts (they get ids 1 and 2)
+curl -s -X POST localhost:8080/api/v1/accounts -H "Content-Type: application/json" -d '{"name":"Alice"}'
+curl -s -X POST localhost:8080/api/v1/accounts -H "Content-Type: application/json" -d '{"name":"Bob"}'
+
+# put money into Alice's account
+curl -s -X POST localhost:8080/api/v1/accounts/1/transactions -H "Content-Type: application/json" \
+  -d '{"type":"CREDIT","amount":1000,"referenceId":"DEP-1"}'
+
+# transfer 250 from Alice to Bob
+curl -s -X POST localhost:8080/api/v1/transfer -H "Content-Type: application/json" \
+  -d '{"fromAccountId":1,"toAccountId":2,"amount":250,"referenceId":"TRF-1","description":"Rent"}'
 ```
 
-If you start the application from an IDE, add the same variables to the run configuration.
+Then:
 
-**Note:** Never commit real database passwords or other sensitive credentials to the repository.
+1. Open **Mailpit** (http://localhost:8025): two emails, a debit alert and a credit alert.
+2. Open **Kafka UI** (http://localhost:8085) → Topics → `ledger.transfer-completed.v1` → Messages: the event.
+3. Send the transfer **again with the same `referenceId`**: you get the same response, the balances do not change, and no new email or event appears.
 
-Hibernate is configured with `ddl-auto: validate`: on startup it checks that the entities match the tables created by Flyway, and the application refuses to start if they do not.
+More experiments, such as stopping Kafka or the mail server, are in [Operations](docs/OPERATIONS.md).
 
-## 6. Run the Application
+## Running the services from your IDE
 
-Make sure MySQL is running and the environment variables from the previous step are set.
-
-### Option 1: Using Maven
+Use this when you want to debug the code. Docker runs only the infrastructure.
 
 ```bash
-mvn spring-boot:run
+docker compose up -d mysql kafka mailpit
+./mvnw -DskipTests install        # once: builds common-events into your local Maven repository
 ```
 
-### Option 2: Using Maven Wrapper
-
-On Windows:
-
-```bat
-mvnw.cmd spring-boot:run
-```
-
-On Linux or macOS:
+Then run `TransactionLedgerApplication` (ledger-service) and `NotificationServiceApplication` (notification-service) from the IDE, or:
 
 ```bash
 ./mvnw -pl ledger-service spring-boot:run
+./mvnw -pl notification-service spring-boot:run
 ```
 
-Flyway applies the database migrations when the application starts, provided the database connection succeeds.
+Set these environment variables for both (PowerShell: `$env:NAME = "value"`):
 
-Once the application starts successfully, the API is available at:
+```
+DB_USERNAME=ledger
+DB_PASSWORD=<the password from your .env>
+```
 
-`http://localhost:8080`
+and for `ledger-service` also `SPRING_DATASOURCE_URL=jdbc:mysql://localhost:3307/transactiondb`.
 
-## 7. API Endpoints
+The first run of Compose creates both databases. `notification-service` already defaults to `localhost:3307`, `localhost:9092` (Kafka) and `localhost:1025` (mail).
 
-The application exposes the following six endpoints.
+## Configuration
 
-| #   | Method | Endpoint                             | Description                            |
-| --- | ------ | ------------------------------------ | -------------------------------------- |
-| 1   | POST   | `/api/v1/accounts`                   | Create an account                      |
-| 2   | GET    | `/api/v1/accounts/{id}`              | Retrieve account details               |
-| 3   | GET    | `/api/v1/accounts/{id}/balance`      | Retrieve the current account balance   |
-| 4   | POST   | `/api/v1/accounts/{id}/transactions` | Create a credit or debit transaction   |
-| 5   | GET    | `/api/v1/accounts/{id}/transactions` | Retrieve paginated transaction history |
-| 6   | POST   | `/api/v1/transfer`                   | Transfer money between two accounts    |
+Credentials are never stored in the repository. Everything is configured with environment variables, and any Spring property can also be overridden by its environment-variable form.
 
-For complete request examples, response formats, query parameters, and error responses, refer to [API Contracts](docs/API_CONTRACTS.md).
+| Variable | Service | Default | Description |
+|---|---|---|---|
+| `DB_PASSWORD` | both | none (required) | Database password |
+| `DB_USERNAME` | both | `root` (ledger), `ledger` (notification) | Database user |
+| `SPRING_DATASOURCE_URL` | both | local MySQL URL in `application.yaml` | JDBC URL |
+| `KAFKA_BOOTSTRAP_SERVERS` | both | `localhost:9092` | Kafka address |
+| `OUTBOX_PUBLISHER_ENABLED` | ledger | `true` | Turns the outbox publisher on or off |
+| `MAIL_HOST` | notification | `localhost` | SMTP server |
+| `MAIL_PORT` | notification | `1025` | SMTP port |
 
-## 8. API Documentation (Swagger UI)
+In Docker Compose, `DB_PASSWORD` comes from your `.env` file, which is ignored by Git. Never commit real passwords.
 
-The application integrates Swagger UI using Springdoc OpenAPI to provide interactive API documentation.
+## API
 
-Swagger UI allows users to explore the available API endpoints, view request and response structures, and execute API requests directly from the browser.
+`ledger-service` exposes six endpoints:
 
-Once the application is running, access Swagger UI using:
+| # | Method | Endpoint | Description |
+|---|---|---|---|
+| 1 | POST | `/api/v1/accounts` | Create an account |
+| 2 | GET | `/api/v1/accounts/{id}` | Get account details |
+| 3 | GET | `/api/v1/accounts/{id}/balance` | Get the current balance |
+| 4 | POST | `/api/v1/accounts/{id}/transactions` | Create a credit or debit transaction |
+| 5 | GET | `/api/v1/accounts/{id}/transactions` | Paginated transaction history, optional type filter |
+| 6 | POST | `/api/v1/transfer` | Transfer money between two accounts |
 
-**Swagger UI:** http://localhost:8080/swagger-ui.html
+Requests, responses, validation rules and error formats: [API Contracts](docs/API_CONTRACTS.md). Interactive documentation: http://localhost:8080/swagger-ui.html.
 
-**OpenAPI Specification:** http://localhost:8080/v3/api-docs
+### Idempotent requests
 
-## 9. Key Features
-
-### Account Management
-
-- Create accounts with automatically generated account IDs.
-- Retrieve account details.
-- Retrieve the current balance of an account.
-- Initialize new accounts with a zero balance.
-
-### Transaction Management
-
-- Create credit and debit transactions.
-- Validate transaction amounts.
-- Prevent debit transactions when the available balance is insufficient.
-- Record the balance after each transaction.
-- Idempotent by `referenceId`: a retry of an identical request returns the original result, and a conflicting request is rejected (see section 10).
-
-### Transaction History
-
-- Retrieve transaction history for a specific account.
-- Filter transactions by type: `CREDIT` or `DEBIT`.
-- Support zero-based pagination.
-- Configure page size, with a maximum of 100 transactions per page.
-
-### Money Transfers
-
-- Transfer funds between two existing accounts.
-- Create a debit entry for the sender and a credit entry for the receiver.
-- Update both account balances within a single database transaction.
-- Lock accounts in ascending ID order to reduce the risk of deadlocks.
-- Roll back the transfer if an operation fails within the transaction.
-- Idempotent by `referenceId`, in the same way as transactions.
-
-### Concurrency Safety
-
-- Accounts are locked with pessimistic write locks before their balance is read, for both transactions and transfers, so concurrent requests cannot overdraw an account or lose an update.
-- Database constraints act as a second line of defence: `CHECK (balance >= 0)`, `CHECK (amount > 0)`, and a unique `(account_id, reference_id)` pair.
-
-## 10. Idempotent Requests and Retries
-
-Clients may safely retry `POST /api/v1/accounts/{id}/transactions` and `POST /api/v1/transfer` (for example after a network timeout) by sending the request again with the **same `referenceId`**.
+Credit/debit transactions and transfers can be retried safely by sending the **same `referenceId`**.
 
 | Situation | Result |
 |---|---|
-| The `referenceId` has not been used before | The request is processed normally |
-| Same `referenceId` and an **identical** request | The **original result** is returned with the original status (`201 Created`). No money moves again. |
-| Same `referenceId` but a **different** request | `409 Conflict` |
-| An earlier attempt with this `referenceId` **failed** (for example insufficient funds) | Nothing was saved, so the retry is processed normally |
+| New `referenceId` | Processed normally |
+| Same `referenceId`, identical request | Original result returned (`201`), nothing changes again |
+| Same `referenceId`, different request | `409 Conflict` |
+| An earlier attempt with this `referenceId` failed | Nothing was saved, so the retry is processed normally |
 
-See [API Contracts](docs/API_CONTRACTS.md) for what counts as an identical request, and [Assumptions](docs/ASSUMPTIONS.md) for the details.
+### Errors
 
-## 11. Database Migrations
+All errors use one structure: `timestamp`, `status`, `error`, `message`.
 
-Flyway manages database schema changes using migration scripts stored in:
-
-`src/main/resources/db/migration/`
-
-Ensure that the configured MySQL user has sufficient permissions to create or modify the required tables.
-
-## 12. Error Handling
-
-The application returns a structured error response (`timestamp`, `status`, `error`, `message`) produced by a central exception handler.
-
-| Situation | HTTP status |
+| Situation | Status |
 |---|---|
-| Invalid request data, malformed JSON, unsupported fields | `400 Bad Request` |
-| Invalid pagination parameters or transaction type | `400 Bad Request` |
-| Transfer with identical source and destination account | `400 Bad Request` |
-| Account not found | `404 Not Found` |
-| `referenceId` already used by a different request | `409 Conflict` |
-| Insufficient funds | `422 Unprocessable Entity` |
+| Invalid input, malformed JSON, unknown fields, same source and destination account | `400` |
+| Account not found | `404` |
+| `referenceId` already used by a different request | `409` |
+| Insufficient funds | `422` |
 
-Refer to the [API Contracts](docs/API_CONTRACTS.md) document for response examples.
+## Events and notifications
 
-## 13. Testing
+Every completed transfer publishes a `TransferCompleted` event to the Kafka topic `ledger.transfer-completed.v1`. `notification-service` turns it into one email per account.
 
-Run all tests from the project root (Docker must be running):
+| | |
+|---|---|
+| Key | the sending account id |
+| Value | JSON: `eventId`, `schemaVersion`, `occurredAt`, `fromAccountId`, `toAccountId`, `amount`, `referenceId`, `description` |
+| Delivery | at least once, duplicates ignored by the consumer |
+| Failed messages | retried 3 times, then moved to `ledger.transfer-completed.v1.dlt` |
+
+Full contract, email templates and failure handling: [Events](docs/EVENTS.md).
+
+## How reliability is achieved
+
+| Concern | Mechanism |
+|---|---|
+| Two requests change one account at once | Pessimistic write lock (`SELECT ... FOR UPDATE`) before the balance is read |
+| Opposite transfers between the same two accounts | Accounts are always locked lowest id first, so no deadlock |
+| Overdraft or lost update, even if the code had a bug | Database constraints: `CHECK (balance >= 0)`, `CHECK (amount > 0)`, unique `(account_id, reference_id)` |
+| Client retries after a timeout | Idempotency by `referenceId` |
+| Transfer committed but the event lost, or an event for a transfer that rolled back | Transactional outbox: both in one database transaction |
+| Kafka is down | The transfer still succeeds. The event is published when Kafka returns. |
+| The same event is delivered twice | `UNIQUE (event_id, account_id)` on notifications |
+| A bad message in the topic | Dead-letter topic. Other messages continue. |
+| The mail server is down | Retry, then circuit breaker. Notifications stay stored and are sent later. |
+| Schema changes drifting from the code | Flyway migrations and Hibernate `ddl-auto: validate` |
+
+## Testing
+
+Docker must be running, because integration tests start MySQL, Kafka and a mail server in temporary containers.
 
 ```bash
-./mvnw test
+./mvnw -B verify
 ```
 
-On Windows: `mvnw.cmd test`.
-
-| Layer | What it covers | Database |
+| Layer | What it covers | Infrastructure |
 |---|---|---|
-| **Unit tests** (`service` package) | Business rules in `AccountService`, `TransactionService` and `TransferService`: balance math, validation, lock order, duplicate and idempotent-retry handling | None (Mockito mocks) |
-| **Web-layer tests** (`controller` package) | Request validation, JSON responses and HTTP status codes for every endpoint, including the exception handler | None (`@WebMvcTest`) |
-| **Integration tests** (`integration` package) | The full application against a real MySQL started by Testcontainers, with Flyway migrations applied | Real MySQL in Docker |
-| **Concurrency tests** | Many threads calling the services at once: no deadlocks, no overdrafts, no lost updates, and a consistent ledger afterwards | Real MySQL in Docker |
-| **Idempotency tests** | Retries with the same `referenceId` replay the original result, and conflicting requests are rejected | Real MySQL in Docker |
+| Unit tests | Business rules (balances, validation, lock order, idempotency), outbox publisher behaviour when Kafka fails, notification creation and duplicate handling, email dispatcher behaviour | None (Mockito) |
+| Web-layer tests | Validation, JSON, status codes and error responses of every endpoint | None (`@WebMvcTest`) |
+| Integration tests | Whole services against real MySQL with Flyway migrations, including actuator health | MySQL |
+| Concurrency tests | Many threads at once: no deadlocks, no overdrafts, no lost updates, consistent ledger afterwards | MySQL |
+| Idempotency tests | Replays return the original result, conflicts are rejected | MySQL |
+| Outbox tests | Exactly one event per transfer, none for failures or replays, rollback together with the transfer | MySQL |
+| Kafka tests | A transfer reaches Kafka exactly once, in order. The consumer stores notifications, ignores duplicates and dead-letters bad messages. | MySQL, Kafka |
+| Email tests | Real emails arrive in Mailpit. With the mail server down, notifications are kept and the circuit opens. | MySQL, Kafka, Mailpit |
 
-Run a single test class, for example:
+Run one test class:
 
 ```bash
-./mvnw test -Dtest=ConcurrencyIntegrationTest
+./mvnw -B test -Dtest=ConcurrencyIntegrationTest -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
-Integration tests do not use your local MySQL or your `DB_PASSWORD`; each run starts a clean, temporary database container and removes it afterwards.
+GitHub Actions runs `./mvnw -B verify` and then builds the Docker image of each service on every push and pull request.
 
-## 14. Assumptions
+## Project structure
 
-The application follows defined business rules for account creation, transaction processing, reference validation, idempotent retries, pagination, and money transfers.
+```
+transaction-ledger/
+├── pom.xml                  parent POM (modules below)
+├── common-events/           shared event contract and topic names (no Spring code)
+├── ledger-service/          REST API, ledger, idempotency, outbox, Kafka publisher (port 8080)
+├── notification-service/    Kafka consumer, notifications, email sending (port 8081)
+├── docker/mysql-init/       creates the second database on the first start of MySQL
+├── Dockerfile               one multi-stage Dockerfile; the SERVICE build argument picks the module
+├── docker-compose.yml       the whole system
+├── .env.example             template for your local .env
+├── .github/workflows/       CI pipeline
+└── docs/                    detailed documentation
+```
 
-See [Assumptions](docs/ASSUMPTIONS.md) for the detailed business rules and implementation assumptions.
+## Documentation
 
-## 15. Stopping the Application
+| Document | Contents |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | Diagrams, failure scenarios, design decisions, known limitations |
+| [API Contracts](docs/API_CONTRACTS.md) | Every endpoint: requests, responses, errors, health endpoints |
+| [Events](docs/EVENTS.md) | Kafka event contract, outbox, consumer behaviour, email format |
+| [Assumptions](docs/ASSUMPTIONS.md) | Business rules and implementation assumptions |
+| [Operations](docs/OPERATIONS.md) | Ports, useful queries and commands, experiments, troubleshooting |
 
-Stop the Spring Boot application by pressing `Ctrl+C` in the terminal where it is running.
+## Limitations and next steps
 
-Stop MySQL separately if you no longer need it.
+- No authentication or authorization, and a single implicit currency.
+- Emails go to placeholder addresses (`account-<id>@example.com`), because the ledger stores no email addresses. Locally they land in Mailpit.
+- One Kafka broker, JSON events without a schema registry, and manual replay of dead-letter messages.
+- Planned: a short-lived AWS deployment (ECS Fargate, RDS, Terraform) with a GitHub Actions deploy workflow.
 
-## 16. Repository Contents
-
-1. **Source Code** (`src/main`): the Spring Boot application.
-2. **Tests** (`src/test`): unit, web-layer, integration, concurrency and idempotency tests.
-3. **README**: project overview, prerequisites, setup and testing instructions.
-4. **API Contracts** (`docs/API_CONTRACTS.md`): endpoint definitions, request and response examples, and error handling.
-5. **Assumptions** (`docs/ASSUMPTIONS.md`): business rules and implementation assumptions.
+See [Architecture](docs/ARCHITECTURE.md#6-known-limitations) for the full list.

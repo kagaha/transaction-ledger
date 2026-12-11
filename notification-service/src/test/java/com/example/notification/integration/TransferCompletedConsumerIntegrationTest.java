@@ -32,7 +32,7 @@ import tools.jackson.databind.json.JsonMapper;
  * INTEGRATION TEST: the whole notification-service with a real Kafka and a real MySQL (both in Docker).
  * We play the role of the ledger-service: we put messages on the topic and watch what the service does.
  */
-@SpringBootTest
+@SpringBootTest(properties = "notification.dispatcher.enabled=false")
 class TransferCompletedConsumerIntegrationTest {
 
     static final MySQLContainer MYSQL = new MySQLContainer("mysql:8.4");

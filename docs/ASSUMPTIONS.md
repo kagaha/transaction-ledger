@@ -88,20 +88,54 @@ The reference ID is not the same as the database-generated transaction ID.
 6. A reference ID reused by a different request is reported with `409 Conflict`.
 7. All errors use one structure: `timestamp`, `status`, `error` and `message`.
 
-## 8. Database and Configuration
+## 8. Events and the Transactional Outbox
 
-1. MySQL is used as the application's persistent database.
-2. Flyway manages database schema migrations.
-3. Migration scripts are maintained under `src/main/resources/db/migration/`.
-4. Database connection settings are in `src/main/resources/application.yaml`. The username comes from the `DB_USERNAME` environment variable (default `root`) and the password from `DB_PASSWORD`, which has no default.
-5. Hibernate runs with `ddl-auto: validate`. It checks the entities against the Flyway-created tables at startup and never changes the schema itself.
-6. Database passwords and other sensitive credentials must not be committed to version control.
-7. Integration tests use a temporary MySQL container started by Testcontainers and do not use the local database or `DB_PASSWORD`. Docker is required to run them.
+1. Only a **completed transfer** produces an event (`TransferCompleted`). Account creation, credit and debit transactions and reads do not.
+2. The event is written to the `outbox_events` table in the **same database transaction** as the transfer. A rolled-back transfer leaves no event, and a committed transfer always has one.
+3. A replayed (idempotent) transfer request creates no new event.
+4. The outbox service refuses to run outside a transaction (`Propagation.MANDATORY`).
+5. A scheduled publisher sends unpublished outbox rows to Kafka, oldest first, up to 100 per round, once per second. A row is marked published only after Kafka has confirmed it.
+6. If sending fails, the publisher stops the round and leaves the row unpublished, so events are never lost and never overtake each other.
+7. Delivery to Kafka is **at least once**. After a crash the same event can be sent twice, so consumers must ignore duplicates, using the unique `eventId`.
+8. The Kafka message key is the sending account's id. Events of the same sending account are therefore read in the order they were published.
+9. The event is plain JSON. Fields may only be added (as optional fields) to a given version; any other change needs a new topic version. See [EVENTS.md](EVENTS.md).
+10. Published outbox rows are kept; there is no clean-up job.
+11. The publisher can be switched off with `OUTBOX_PUBLISHER_ENABLED=false`. The tests do this so that rows stay in a known state.
 
-## 9. Scope and Limitations
+## 9. Notifications
 
-1. The application implements account management, credit and debit transactions, transaction history, and account-to-account transfers.
+1. `notification-service` consumes `ledger.transfer-completed.v1` and creates two notifications per event: a `DEBIT` for the sending account and a `CREDIT` for the receiving account.
+2. At most one notification exists per account per event (`UNIQUE (event_id, account_id)`), so a repeated message creates nothing.
+3. A message that cannot be parsed or that breaks the event's rules goes directly to the dead-letter topic. Other failures are retried 3 times (1, 2 and 4 seconds) before the message is moved there. Dead-letter messages are not replayed automatically.
+4. Storing a notification and sending its email are separate steps. The consumer only stores. A dispatcher sends the emails every 2 seconds.
+5. A notification is `RECORDED` until the mail server accepts the email (`SENT`). After 5 failed sending rounds it becomes `FAILED` and is no longer tried.
+6. The mail call has a retry (3 attempts) and a circuit breaker. While the circuit is open, sending pauses and no attempt is counted against any notification.
+7. Emails never contain balances.
+8. The ledger does not store email addresses. Recipients are placeholders (`account-<id>@example.com`). Locally all emails go to a Mailpit inbox and nothing is delivered to a real address.
+9. Dates in emails use the time zone configured in `notification.display-zone` (default `Asia/Kolkata`). Events always carry UTC.
+10. Notifications are asynchronous. A `201 Created` response to a transfer does not mean the emails have been sent.
+11. `notification-service` has its own database and its own migrations. It never reads the ledger's tables.
+
+## 10. Database and Configuration
+
+1. MySQL is used as the persistent database of both services. Each service has its own schema: `transactiondb` for `ledger-service` and `notificationdb` for `notification-service`. In Docker Compose both schemas live on one MySQL server.
+2. Flyway manages database schema migrations. Migration scripts are in `src/main/resources/db/migration/` of each service. A script must be named `V<number>__description.sql` and end with `.sql`.
+3. Database connection settings are in each service's `src/main/resources/application.yaml`. The username comes from `DB_USERNAME` and the password from `DB_PASSWORD`, which has no default. The JDBC URL can be replaced with `SPRING_DATASOURCE_URL`.
+4. Hibernate runs with `ddl-auto: validate`. It checks the entities against the Flyway-created tables at startup and never changes the schema itself.
+5. Kafka and mail server addresses come from `KAFKA_BOOTSTRAP_SERVERS`, `MAIL_HOST` and `MAIL_PORT`, with defaults that suit running a service on your own computer next to Docker.
+6. Database passwords and other sensitive credentials must not be committed to version control. `.env` is ignored by Git.
+7. Integration tests start temporary MySQL, Kafka and Mailpit containers with Testcontainers. They use neither the local database nor `DB_PASSWORD`. Docker is required to run them.
+8. Topics are created automatically by the local Kafka broker, with a single partition.
+
+## 11. Scope and Limitations
+
+1. The system implements account management, credit and debit transactions, transaction history, account-to-account transfers, and asynchronous notifications for completed transfers.
 2. Authentication, authorization, and user-specific access control are outside the current scope.
 3. Idempotency is based on the client-supplied reference ID within the scope described in section 3. The application does not generate idempotency keys and does not expire them.
 4. All amounts are in a single implicit currency; multi-currency support is not implemented.
 5. The API is intended to maintain consistent account balances and ledger entries through transactional database operations.
+6. The local setup uses a single Kafka broker without replication.
+7. Event compatibility is maintained by convention; there is no schema registry.
+8. Cloud deployment is not part of the current scope.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the design reasoning and the full list of known limitations.
